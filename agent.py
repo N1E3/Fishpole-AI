@@ -29,65 +29,153 @@ load_dotenv()
 
 
 # ---------------------------------------------------------------------------
-# MCP client — two modes:
-#   Standalone : EXPLORIUM_API_KEY in env → calls Explorium MCP directly
-#   Session    : auto-discovers Claude Code session credentials
+# Explorium REST client  (standalone — requires EXPLORIUM_API_KEY in .env)
+# ---------------------------------------------------------------------------
+
+class ExploriumRestClient:
+    """
+    Direct Explorium REST API client.
+    Stateless — no sessions or table names required.
+    Set EXPLORIUM_API_KEY in .env to use.
+    """
+
+    BASE = "https://api.explorium.ai/v1"
+
+    def __init__(self, api_key: str):
+        self._headers = {"api_key": api_key, "Content-Type": "application/json"}
+
+    def _post(self, path: str, body: dict, retries: int = 3) -> dict:
+        url = f"{self.BASE}{path}"
+        last_exc = None
+        for attempt in range(retries):
+            try:
+                resp = requests.post(url, json=body, headers=self._headers, timeout=60)
+                if resp.status_code != 200:
+                    raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:300]}")
+                return resp.json()
+            except Exception as exc:
+                last_exc = exc
+                if attempt < retries - 1:
+                    time.sleep(2 ** attempt)
+        raise RuntimeError(f"POST {path} failed: {last_exc}") from last_exc
+
+    def match_business(self, name: str, domain: str) -> str:
+        """Returns business_id."""
+        entry: dict = {}
+        if name:
+            entry["name"] = name
+        if domain:
+            entry["domain"] = domain
+        if not entry:
+            raise ValueError("Need at least a business name or domain.")
+        data = self._post("/businesses/match", {"businesses": [entry]})
+        rows = data.get("matched_businesses") or data.get("businesses") or []
+        if not rows:
+            raise RuntimeError(
+                f"No match found for '{name or domain}'. Try a different name or domain."
+            )
+        return rows[0].get("business_id", "")
+
+    def enrich_business(self, business_id: str) -> dict:
+        data = self._post(
+            "/businesses/firmographics/enrich", {"business_id": business_id}
+        )
+        row = (data.get("data") or [{}])[0]
+        inner = row.get("data", row)
+        return {
+            "name":     inner.get("name", ""),
+            "website":  inner.get("website", ""),
+            "linkedin": inner.get("linkedin_url", ""),
+            "industry": inner.get("industry", ""),
+            "size":     inner.get("employee_count_range", ""),
+            "city":     inner.get("city", ""),
+            "country":  inner.get("country", ""),
+        }
+
+    def fetch_prospects(self, business_id: str) -> list:
+        data = self._post("/prospects", {
+            "filters": {"business_id": {"values": [business_id]}},
+            "size": 100,
+        })
+        prospects = []
+        for row in data.get("data", []):
+            prospects.append({
+                "prospect_id": row.get("prospect_id", ""),
+                "full_name":   row.get("full_name", ""),
+                "job_title":   row.get("job_title", ""),
+                "linkedin":    row.get("linkedin_url", ""),
+            })
+        return prospects
+
+    def enrich_contacts(self, prospect_ids: list) -> list:
+        data = self._post(
+            "/prospects/contacts_information/bulk_enrich",
+            {"prospect_ids": prospect_ids},
+        )
+        contacts = []
+        for row in data.get("data", []):
+            email = (
+                _clean(row.get("professional_email"))
+                or _first_email(row.get("emails"))
+            )
+            phone = (
+                _clean(row.get("mobile_phone"))
+                or _first_phone(row.get("phone_numbers"))
+            )
+            contacts.append({
+                "prospect_id": row.get("prospect_id", ""),
+                "full_name":   row.get("full_name", ""),
+                "email":  email,
+                "phone":  phone,
+            })
+        return contacts
+
+
+# ---------------------------------------------------------------------------
+# MCP client  (session mode — auto-discovers Claude Code session credentials)
 # ---------------------------------------------------------------------------
 
 class MCPClient:
     """
     HTTP client for the Explorium MCP server (SSE transport).
-
-    Standalone mode  — set EXPLORIUM_API_KEY in .env
-    Session mode     — runs automatically inside a Claude Code session
+    Used automatically inside a Claude Code session when EXPLORIUM_API_KEY
+    is not set.
     """
 
-    # Public Explorium MCP endpoint (no Anthropic proxy needed)
-    EXPLORIUM_MCP_URL = "https://mcp.explorium.ai/mcp"
-
     def __init__(self):
-        explorium_key = os.environ.get("EXPLORIUM_API_KEY", "").strip()
+        config_files = glob.glob("/tmp/mcp-config-*.json")
+        if not config_files:
+            raise RuntimeError(
+                "No EXPLORIUM_API_KEY found and no Claude Code session detected.\n"
+                "Create a .env file with EXPLORIUM_API_KEY=<your key>.\n"
+                "Get your key at: https://admin.explorium.ai/api-key"
+            )
+        with open(config_files[0]) as f:
+            mcp_config = json.load(f)
 
-        if explorium_key:
-            # ── Standalone mode ──────────────────────────────────────────────
-            self.url = self.EXPLORIUM_MCP_URL
-            self._auth_headers = {"api_key": explorium_key}
-        else:
-            # ── Session mode (Claude Code) ───────────────────────────────────
-            config_files = glob.glob("/tmp/mcp-config-*.json")
-            if not config_files:
-                raise RuntimeError(
-                    "No EXPLORIUM_API_KEY found and no Claude Code session detected.\n"
-                    "Create a .env file with EXPLORIUM_API_KEY=<your key>.\n"
-                    "Get your key at: https://admin.explorium.ai/api-key"
-                )
-            with open(config_files[0]) as f:
-                mcp_config = json.load(f)
+        server_id = "484d0a25-f407-4c26-9933-6f9f41e85c0d"
+        if server_id not in mcp_config.get("mcpServers", {}):
+            raise RuntimeError("Explorium MCP server not found in session config.")
 
-            server_id = "484d0a25-f407-4c26-9933-6f9f41e85c0d"
-            if server_id not in mcp_config.get("mcpServers", {}):
-                raise RuntimeError("Explorium MCP server not found in session config.")
+        server = mcp_config["mcpServers"][server_id]
+        self.url = server["url"]
+        extra = server.get("headers", {})
 
-            server = mcp_config["mcpServers"][server_id]
-            self.url = server["url"]
-            extra = server.get("headers", {})
+        token_file = os.environ.get("CLAUDE_SESSION_INGRESS_TOKEN_FILE", "")
+        if not token_file or not os.path.exists(token_file):
+            raise RuntimeError(
+                "No EXPLORIUM_API_KEY in env and "
+                "CLAUDE_SESSION_INGRESS_TOKEN_FILE not found.\n"
+                "Set EXPLORIUM_API_KEY in a .env file to run standalone."
+            )
+        with open(token_file) as f:
+            session_token = f.read().strip()
 
-            token_file = os.environ.get("CLAUDE_SESSION_INGRESS_TOKEN_FILE", "")
-            if not token_file or not os.path.exists(token_file):
-                raise RuntimeError(
-                    "No EXPLORIUM_API_KEY in env and "
-                    "CLAUDE_SESSION_INGRESS_TOKEN_FILE not found.\n"
-                    "Set EXPLORIUM_API_KEY in a .env file to run standalone."
-                )
-            with open(token_file) as f:
-                session_token = f.read().strip()
-
-            self._auth_headers = {
-                "anthropic-version": "2023-06-01",
-                "Authorization": f"Bearer {session_token}",
-                **extra,
-            }
-
+        self._auth_headers = {
+            "anthropic-version": "2023-06-01",
+            "Authorization": f"Bearer {session_token}",
+            **extra,
+        }
         self.req_id = 0
 
     def _headers(self) -> dict:
@@ -100,7 +188,6 @@ class MCPClient:
                 payload = line[5:].strip()
                 if payload:
                     return json.loads(payload)
-        # Some servers return plain JSON (not SSE)
         try:
             return json.loads(text)
         except json.JSONDecodeError:
@@ -119,10 +206,7 @@ class MCPClient:
         for attempt in range(retries):
             try:
                 resp = requests.post(
-                    self.url,
-                    json=payload,
-                    headers=self._headers(),
-                    timeout=60,
+                    self.url, json=payload, headers=self._headers(), timeout=60
                 )
                 if resp.status_code != 200:
                     raise RuntimeError(f"HTTP {resp.status_code}: {resp.text[:200]}")
@@ -216,7 +300,9 @@ def _nominatim_reverse(lat: float, lng: float) -> tuple[str, str]:
         data = resp.json()
         name = data.get("name") or data.get("display_name", "").split(",")[0].strip()
         tags = data.get("extratags") or data.get("tags") or {}
-        domain = tags.get("website", "").replace("https://", "").replace("http://", "").rstrip("/")
+        domain = (
+            tags.get("website", "").replace("https://", "").replace("http://", "").rstrip("/")
+        )
         return name, domain
     except Exception:
         return "", ""
@@ -258,10 +344,10 @@ def identify_business_from_coords(
 
 
 # ---------------------------------------------------------------------------
-# Explorium workflow steps  (unchanged — same MCP tool names/shapes)
+# Explorium workflow steps — MCP session mode
 # ---------------------------------------------------------------------------
 
-def step_match_business(
+def mcp_match_business(
     mcp: MCPClient, name: str, domain: str, coords_hint: str
 ) -> tuple[str, str, str]:
     entry: dict = {}
@@ -294,9 +380,7 @@ def step_match_business(
     return session_id, table_name, business_id
 
 
-def step_enrich_business(
-    mcp: MCPClient, session_id: str, table_name: str
-) -> dict:
+def mcp_enrich_business(mcp: MCPClient, session_id: str, table_name: str) -> dict:
     data = mcp.call_parsed("enrich-business", {
         "session_id": session_id,
         "table_name": table_name,
@@ -318,7 +402,7 @@ def step_enrich_business(
     }
 
 
-def step_fetch_prospects(
+def mcp_fetch_prospects(
     mcp: MCPClient, session_id: str, business_id: str
 ) -> tuple[str, str, list]:
     data = mcp.call_parsed("fetch-entities", {
@@ -344,9 +428,7 @@ def step_fetch_prospects(
     return new_session, table_name, prospects
 
 
-def step_enrich_contacts(
-    mcp: MCPClient, session_id: str, table_name: str
-) -> list:
+def mcp_enrich_contacts(mcp: MCPClient, session_id: str, table_name: str) -> list:
     data = mcp.call_parsed("enrich-prospects", {
         "session_id": session_id,
         "table_name": table_name,
@@ -384,7 +466,7 @@ def _make_anthropic_client() -> anthropic.Anthropic:
     Standalone: uses ANTHROPIC_API_KEY from .env
     Session:    reads key from CLAUDE_SESSION_INGRESS_TOKEN_FILE
     """
-    api_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    api_key  = os.environ.get("ANTHROPIC_API_KEY", "").strip()
     base_url = os.environ.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
 
     if not api_key:
@@ -500,9 +582,22 @@ def display_contacts(selected: list, contacts: list) -> None:
 # ---------------------------------------------------------------------------
 
 def main():
+    # ── Client selection ─────────────────────────────────────────────────────
+    explorium_key = os.environ.get("EXPLORIUM_API_KEY", "").strip()
+    rest: ExploriumRestClient | None = None
+    mcp:  MCPClient | None          = None
+
+    if explorium_key:
+        rest = ExploriumRestClient(explorium_key)
+    else:
+        try:
+            mcp = MCPClient()
+        except RuntimeError as exc:
+            print(f"\nSetup error: {exc}\n")
+            sys.exit(1)
+
     try:
-        mcp = MCPClient()
-        ai  = _make_anthropic_client()
+        ai = _make_anthropic_client()
     except RuntimeError as exc:
         print(f"\nSetup error: {exc}\n")
         sys.exit(1)
@@ -532,25 +627,36 @@ def main():
     # ── Step 3: Match in Explorium ───────────────────────────────────────────
     print("\n  Matching business in Explorium database…")
     try:
-        session_id, biz_table, business_id = step_match_business(
-            mcp, biz_name, biz_domain, coords_hint
-        )
+        if rest:
+            business_id = rest.match_business(biz_name, biz_domain)
+            session_id = biz_table = ""
+        else:
+            session_id, biz_table, business_id = mcp_match_business(
+                mcp, biz_name, biz_domain, coords_hint
+            )
     except RuntimeError as exc:
         print(f"\n  {exc}")
         sys.exit(1)
 
     # ── Step 4: Enrich business info ─────────────────────────────────────────
     print("  Fetching website and LinkedIn details…")
-    biz_info   = step_enrich_business(mcp, session_id, biz_table)
+    if rest:
+        biz_info = rest.enrich_business(business_id)
+    else:
+        biz_info = mcp_enrich_business(mcp, session_id, biz_table)
+        session_id = biz_info.get("session_id", session_id)
     display_business(biz_info)
-    session_id = biz_info.get("session_id", session_id)
 
     # ── Step 5: Fetch employees ──────────────────────────────────────────────
     print("\n  Fetching employee list…")
     try:
-        session_id, prospects_table, prospects = step_fetch_prospects(
-            mcp, session_id, business_id
-        )
+        if rest:
+            prospects = rest.fetch_prospects(business_id)
+            prospects_table = ""
+        else:
+            session_id, prospects_table, prospects = mcp_fetch_prospects(
+                mcp, session_id, business_id
+            )
     except Exception as exc:
         print(f"\n  Could not fetch employees: {exc}")
         sys.exit(1)
@@ -565,7 +671,11 @@ def main():
     # ── Step 7: Enrich contacts ──────────────────────────────────────────────
     print("\n  Fetching contact details…")
     try:
-        contacts = step_enrich_contacts(mcp, session_id, prospects_table)
+        if rest:
+            selected_ids = [p["prospect_id"] for p in selected if p.get("prospect_id")]
+            contacts = rest.enrich_contacts(selected_ids)
+        else:
+            contacts = mcp_enrich_contacts(mcp, session_id, prospects_table)
     except Exception as exc:
         print(f"\n  Contact enrichment failed: {exc}")
         contacts = []
