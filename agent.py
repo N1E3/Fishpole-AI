@@ -5,9 +5,13 @@ FishPole Location Business Agent
 Enter GPS coordinates → identifies the business → lists employees →
 prompts for selection → returns email + mobile for chosen employees.
 
-Requirements: run inside a Claude Code session (MCP token auto-discovered).
-Install deps:  pip install -r requirements.txt
-Run:           python3 agent.py
+Standalone usage (outside Claude Code):
+  1. Copy .env.example to .env and fill in EXPLORIUM_API_KEY + ANTHROPIC_API_KEY
+  2. pip install -r requirements.txt
+  3. python3 agent.py
+
+Inside Claude Code (no .env needed — credentials auto-discovered from session):
+  python3 agent.py
 """
 
 import glob
@@ -19,65 +23,91 @@ import time
 
 import anthropic
 import requests
+from dotenv import load_dotenv
+
+load_dotenv()
 
 
 # ---------------------------------------------------------------------------
-# MCP client — talks to Explorium tools via the Anthropic CCR proxy (SSE)
+# MCP client — two modes:
+#   Standalone : EXPLORIUM_API_KEY in env → calls Explorium MCP directly
+#   Session    : auto-discovers Claude Code session credentials
 # ---------------------------------------------------------------------------
 
 class MCPClient:
-    """HTTP client for the Explorium MCP server (SSE transport)."""
+    """
+    HTTP client for the Explorium MCP server (SSE transport).
+
+    Standalone mode  — set EXPLORIUM_API_KEY in .env
+    Session mode     — runs automatically inside a Claude Code session
+    """
+
+    # Public Explorium MCP endpoint (no Anthropic proxy needed)
+    EXPLORIUM_MCP_URL = "https://mcp.explorium.ai/mcp"
 
     def __init__(self):
-        # Discover the session MCP config written by Claude Code at startup
-        config_files = glob.glob("/tmp/mcp-config-*.json")
-        if not config_files:
-            raise RuntimeError(
-                "No MCP config found in /tmp. "
-                "This agent must be run inside a Claude Code session."
-            )
-        with open(config_files[0]) as f:
-            mcp_config = json.load(f)
+        explorium_key = os.environ.get("EXPLORIUM_API_KEY", "").strip()
 
-        server_id = "484d0a25-f407-4c26-9933-6f9f41e85c0d"
-        if server_id not in mcp_config.get("mcpServers", {}):
-            raise RuntimeError("Explorium MCP server not found in session config.")
+        if explorium_key:
+            # ── Standalone mode ──────────────────────────────────────────────
+            self.url = self.EXPLORIUM_MCP_URL
+            self._auth_headers = {"api_key": explorium_key}
+        else:
+            # ── Session mode (Claude Code) ───────────────────────────────────
+            config_files = glob.glob("/tmp/mcp-config-*.json")
+            if not config_files:
+                raise RuntimeError(
+                    "No EXPLORIUM_API_KEY found and no Claude Code session detected.\n"
+                    "Create a .env file with EXPLORIUM_API_KEY=<your key>.\n"
+                    "Get your key at: https://admin.explorium.ai/api-key"
+                )
+            with open(config_files[0]) as f:
+                mcp_config = json.load(f)
 
-        server = mcp_config["mcpServers"][server_id]
-        self.url = server["url"]
-        self.extra_headers = server.get("headers", {})
+            server_id = "484d0a25-f407-4c26-9933-6f9f41e85c0d"
+            if server_id not in mcp_config.get("mcpServers", {}):
+                raise RuntimeError("Explorium MCP server not found in session config.")
 
-        # Read session token provided by Claude Code
-        token_file = os.environ.get("CLAUDE_SESSION_INGRESS_TOKEN_FILE", "")
-        if not token_file or not os.path.exists(token_file):
-            raise RuntimeError(
-                "CLAUDE_SESSION_INGRESS_TOKEN_FILE not set. "
-                "Run this agent inside a Claude Code session."
-            )
-        with open(token_file) as f:
-            self.token = f.read().strip()
+            server = mcp_config["mcpServers"][server_id]
+            self.url = server["url"]
+            extra = server.get("headers", {})
+
+            token_file = os.environ.get("CLAUDE_SESSION_INGRESS_TOKEN_FILE", "")
+            if not token_file or not os.path.exists(token_file):
+                raise RuntimeError(
+                    "No EXPLORIUM_API_KEY in env and "
+                    "CLAUDE_SESSION_INGRESS_TOKEN_FILE not found.\n"
+                    "Set EXPLORIUM_API_KEY in a .env file to run standalone."
+                )
+            with open(token_file) as f:
+                session_token = f.read().strip()
+
+            self._auth_headers = {
+                "anthropic-version": "2023-06-01",
+                "Authorization": f"Bearer {session_token}",
+                **extra,
+            }
 
         self.req_id = 0
 
-    def _headers(self):
-        return {
-            "Content-Type": "application/json",
-            "anthropic-version": "2023-06-01",
-            "Authorization": f"Bearer {self.token}",
-            **self.extra_headers,
-        }
+    def _headers(self) -> dict:
+        return {"Content-Type": "application/json", **self._auth_headers}
 
     def _parse_sse(self, text: str) -> dict:
-        """Extract the JSON payload from an SSE response."""
+        """Extract JSON payload from an SSE response."""
         for line in text.splitlines():
             if line.startswith("data:"):
                 payload = line[5:].strip()
                 if payload:
                     return json.loads(payload)
-        raise ValueError(f"No data line found in SSE response: {text[:200]}")
+        # Some servers return plain JSON (not SSE)
+        try:
+            return json.loads(text)
+        except json.JSONDecodeError:
+            raise ValueError(f"Unparseable MCP response: {text[:200]}")
 
     def call(self, tool_name: str, arguments: dict, retries: int = 3) -> dict:
-        """Call a named MCP tool and return the parsed result."""
+        """Call a named MCP tool and return the raw result dict."""
         self.req_id += 1
         payload = {
             "jsonrpc": "2.0",
@@ -85,6 +115,7 @@ class MCPClient:
             "id": self.req_id,
             "params": {"name": tool_name, "arguments": arguments},
         }
+        last_exc = None
         for attempt in range(retries):
             try:
                 resp = requests.post(
@@ -100,10 +131,10 @@ class MCPClient:
                     raise RuntimeError(f"MCP error: {data['error']}")
                 return data.get("result", {})
             except Exception as exc:
+                last_exc = exc
                 if attempt < retries - 1:
                     time.sleep(2 ** attempt)
-                    continue
-                raise RuntimeError(f"MCP call '{tool_name}' failed: {exc}") from exc
+        raise RuntimeError(f"MCP call '{tool_name}' failed: {last_exc}") from last_exc
 
     def call_parsed(self, tool_name: str, arguments: dict) -> dict:
         """Call a tool and parse the text content block as JSON."""
@@ -117,7 +148,6 @@ class MCPClient:
 # ---------------------------------------------------------------------------
 
 def _extract_content_text(result: dict) -> str:
-    """Pull text from an MCP tool result's content blocks."""
     parts = []
     for block in result.get("content", []):
         if isinstance(block, dict) and block.get("type") == "text":
@@ -128,7 +158,6 @@ def _extract_content_text(result: dict) -> str:
 
 
 def _clean(value) -> str:
-    """Return a printable string, or '—' for empty/null values."""
     if value is None:
         return "—"
     s = str(value).strip()
@@ -136,7 +165,6 @@ def _clean(value) -> str:
 
 
 def _first_email(contact_emails) -> str:
-    """Extract primary professional email from contact_emails list."""
     if not contact_emails:
         return "—"
     if isinstance(contact_emails, str):
@@ -144,7 +172,6 @@ def _first_email(contact_emails) -> str:
             contact_emails = json.loads(contact_emails)
         except json.JSONDecodeError:
             return _clean(contact_emails)
-    # Prefer current_professional, then any entry
     for entry in contact_emails:
         if isinstance(entry, dict) and entry.get("type") == "current_professional":
             return _clean(entry.get("address", ""))
@@ -154,7 +181,6 @@ def _first_email(contact_emails) -> str:
 
 
 def _first_phone(contact_phone_numbers) -> str:
-    """Extract first phone number from contact_phone_numbers list."""
     if not contact_phone_numbers:
         return "—"
     if isinstance(contact_phone_numbers, str):
@@ -168,24 +194,52 @@ def _first_phone(contact_phone_numbers) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Business identification from coordinates
+# Geocoding — coordinates → business name/domain
+# Primary:  Nominatim (free, no key, works outside Claude Code)
+# Fallback: Claude's geographic knowledge
 # ---------------------------------------------------------------------------
+
+def _nominatim_reverse(lat: float, lng: float) -> tuple[str, str]:
+    """
+    Reverse geocode via Nominatim OSM.
+    Returns (name, domain) — domain may be empty string.
+    """
+    try:
+        resp = requests.get(
+            "https://nominatim.openstreetmap.org/reverse",
+            params={"lat": lat, "lon": lng, "format": "json", "zoom": 18},
+            headers={"User-Agent": "FishPole-Agent/1.0 (nerkenterprise@gmail.com)"},
+            timeout=8,
+        )
+        if resp.status_code != 200:
+            return "", ""
+        data = resp.json()
+        name = data.get("name") or data.get("display_name", "").split(",")[0].strip()
+        tags = data.get("extratags") or data.get("tags") or {}
+        domain = tags.get("website", "").replace("https://", "").replace("http://", "").rstrip("/")
+        return name, domain
+    except Exception:
+        return "", ""
+
 
 def identify_business_from_coords(
     lat: float, lng: float, ai: anthropic.Anthropic
 ) -> tuple[str, str]:
     """
-    Ask Claude to identify the business at (lat, lng).
-    Returns (business_name, domain) — domain may be empty string.
-    Nominatim is not available in this environment, so Claude's geographic
-    knowledge is used as the geocoding layer.
+    Returns (business_name, domain).
+    Tries Nominatim first; falls back to Claude's geographic knowledge.
     """
+    name, domain = _nominatim_reverse(lat, lng)
+    if name and len(name) > 2:
+        return name, domain
+
+    # Fallback: ask Claude
     prompt = (
         f"GPS coordinates: latitude={lat}, longitude={lng}. "
         "Using your geographic knowledge, what specific business, organisation, "
-        "or venue is most likely situated at (or very close to) these coordinates? "
-        "Respond with ONLY valid JSON — no prose, no markdown — with keys: "
-        "'name' (business name string) and 'domain' (website domain string or empty). "
+        "or venue is most likely at (or very close to) these coordinates? "
+        "Reply with ONLY valid JSON, no prose: "
+        '{"name": "<business name>", "domain": "<website domain or empty string>"}. '
         "If you cannot identify a specific business, set name to empty string."
     )
     msg = ai.messages.create(
@@ -197,23 +251,19 @@ def identify_business_from_coords(
     raw = re.sub(r"^```[a-z]*\n?", "", raw)
     raw = re.sub(r"\n?```$", "", raw)
     try:
-        data = json.loads(raw)
-        return data.get("name", "").strip(), data.get("domain", "").strip()
+        result = json.loads(raw)
+        return result.get("name", "").strip(), result.get("domain", "").strip()
     except json.JSONDecodeError:
         return "", ""
 
 
 # ---------------------------------------------------------------------------
-# Explorium workflow steps
+# Explorium workflow steps  (unchanged — same MCP tool names/shapes)
 # ---------------------------------------------------------------------------
 
 def step_match_business(
     mcp: MCPClient, name: str, domain: str, coords_hint: str
 ) -> tuple[str, str, str]:
-    """
-    Match a business by name/domain.
-    Returns (session_id, table_name, business_id).
-    """
     entry: dict = {}
     if name:
         entry["name"] = name
@@ -229,8 +279,6 @@ def step_match_business(
 
     session_id = data.get("session_id", "")
     table_name = data.get("table_name", "")
-
-    # business_id lives inside sample_data[0] or matched_businesses[0]
     business_id = ""
     for key in ("sample_data", "matched_businesses", "businesses"):
         rows = data.get(key, [])
@@ -241,17 +289,14 @@ def step_match_business(
 
     if not session_id or not business_id:
         raise RuntimeError(
-            f"No match found for '{name or domain}'. "
-            "Try a different name or domain."
+            f"No match found for '{name or domain}'. Try a different name or domain."
         )
-
     return session_id, table_name, business_id
 
 
 def step_enrich_business(
     mcp: MCPClient, session_id: str, table_name: str
 ) -> dict:
-    """Enrich business with firmographics. Returns a flat info dict."""
     data = mcp.call_parsed("enrich-business", {
         "session_id": session_id,
         "table_name": table_name,
@@ -261,14 +306,13 @@ def step_enrich_business(
     })
     sample = (data.get("sample_data") or [{}])[0]
     return {
-        "name": sample.get("firmo_name", ""),
-        "website": sample.get("firmo_website", ""),
+        "name":     sample.get("firmo_name", ""),
+        "website":  sample.get("firmo_website", ""),
         "linkedin": sample.get("firmo_linkedin_profile", ""),
         "industry": sample.get("firmo_linkedin_industry_category", ""),
-        "size": sample.get("firmo_number_of_employees_range", ""),
-        "city": sample.get("firmo_city_name", ""),
-        "country": sample.get("firmo_country_name", ""),
-        # Updated session/table for chaining
+        "size":     sample.get("firmo_number_of_employees_range", ""),
+        "city":     sample.get("firmo_city_name", ""),
+        "country":  sample.get("firmo_country_name", ""),
         "session_id": data.get("session_id", session_id),
         "table_name": data.get("table_name", table_name),
     }
@@ -277,11 +321,6 @@ def step_enrich_business(
 def step_fetch_prospects(
     mcp: MCPClient, session_id: str, business_id: str
 ) -> tuple[str, str, list]:
-    """
-    Fetch employees (prospects) for the business.
-    Returns (session_id, table_name, prospects_list).
-    Each prospect has normalised keys: full_name, job_title, prospect_id.
-    """
     data = mcp.call_parsed("fetch-entities", {
         "entity_type": "prospects",
         "filters": {"business_id": {"values": [business_id]}},
@@ -290,35 +329,24 @@ def step_fetch_prospects(
         "tool_reasoning": "List employees at business",
         "estimate_cost": True,
     })
-
     new_session = data.get("session_id", session_id)
-    table_name = data.get("table_name", "")
-
-    # Rows are inside preview.preview_data
-    rows = (data.get("preview") or {}).get("preview_data", [])
-    if not rows:
-        rows = data.get("sample_data", [])
-
+    table_name  = data.get("table_name", "")
+    rows = (data.get("preview") or {}).get("preview_data", []) or data.get("sample_data", [])
     prospects = []
     for row in rows:
         prospects.append({
             "prospect_id": row.get("prospect_id", ""),
-            "full_name": row.get("prospect_full_name")
-                or f"{row.get('prospect_first_name','')} {row.get('prospect_last_name','')}".strip(),
-            "job_title": row.get("prospect_job_title", ""),
-            "linkedin": row.get("prospect_linkedin", ""),
+            "full_name":   row.get("prospect_full_name")
+                           or f"{row.get('prospect_first_name','')} {row.get('prospect_last_name','')}".strip(),
+            "job_title":   row.get("prospect_job_title", ""),
+            "linkedin":    row.get("prospect_linkedin", ""),
         })
-
     return new_session, table_name, prospects
 
 
 def step_enrich_contacts(
     mcp: MCPClient, session_id: str, table_name: str
 ) -> list:
-    """
-    Enrich the prospects table with email + phone.
-    Returns list of contact dicts keyed by prospect_id.
-    """
     data = mcp.call_parsed("enrich-prospects", {
         "session_id": session_id,
         "table_name": table_name,
@@ -327,7 +355,6 @@ def step_enrich_contacts(
         "estimate_cost": True,
         "sample_size": 10,
     })
-
     contacts = []
     for row in data.get("sample_data", []):
         email = (
@@ -340,11 +367,39 @@ def step_enrich_contacts(
         )
         contacts.append({
             "prospect_id": row.get("prospect_id", ""),
-            "full_name": row.get("prospect_full_name", ""),
+            "full_name":   row.get("prospect_full_name", ""),
             "email": email,
             "phone": phone,
         })
     return contacts
+
+
+# ---------------------------------------------------------------------------
+# Anthropic client factory
+# ---------------------------------------------------------------------------
+
+def _make_anthropic_client() -> anthropic.Anthropic:
+    """
+    Build an Anthropic client.
+    Standalone: uses ANTHROPIC_API_KEY from .env
+    Session:    reads key from CLAUDE_SESSION_INGRESS_TOKEN_FILE
+    """
+    api_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    base_url = os.environ.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
+
+    if not api_key:
+        token_file = os.environ.get("CLAUDE_SESSION_INGRESS_TOKEN_FILE", "")
+        if token_file and os.path.exists(token_file):
+            with open(token_file) as f:
+                api_key = f.read().strip()
+
+    if not api_key:
+        raise RuntimeError(
+            "No Anthropic API key found.\n"
+            "Set ANTHROPIC_API_KEY in your .env file.\n"
+            "Get a key at: https://console.anthropic.com/settings/keys"
+        )
+    return anthropic.Anthropic(api_key=api_key, base_url=base_url)
 
 
 # ---------------------------------------------------------------------------
@@ -364,15 +419,15 @@ def prompt_coords() -> tuple[float, float]:
             lat, lng = float(parts[0]), float(parts[1])
             if -90 <= lat <= 90 and -180 <= lng <= 180:
                 return lat, lng
-            print("  Out of range — latitude must be -90…90, longitude -180…180")
+            print("  Out of range — latitude -90…90, longitude -180…180")
         except (ValueError, IndexError):
-            print("  Invalid format — please enter two numbers separated by a comma.")
+            print("  Invalid format — enter two numbers separated by a comma.")
 
 
 def prompt_business_name(reason: str = "") -> tuple[str, str]:
     if reason:
         print(f"\n  {reason}")
-    name = input("  Business name: ").strip()
+    name   = input("  Business name: ").strip()
     domain = input("  Website domain (optional, press Enter to skip): ").strip()
     return name, domain
 
@@ -384,20 +439,17 @@ def display_business(info: dict) -> None:
     print(f"  LinkedIn : {_clean(info.get('linkedin'))}")
     print(f"  Industry : {_clean(info.get('industry'))}")
     print(f"  Size     : {_clean(info.get('size'))} employees")
-    city = _clean(info.get("city"))
-    country = _clean(info.get("country"))
+    city, country = _clean(info.get("city")), _clean(info.get("country"))
     if city != "—" or country != "—":
-        loc = ", ".join(p for p in [city, country] if p != "—")
-        print(f"  Location : {loc}")
+        print(f"  Location : {', '.join(p for p in [city, country] if p != '—')}")
 
 
 def prompt_select_employees(prospects: list) -> list:
-    """Display numbered list; return selected prospect dicts."""
     print()
     print(f"  Found {len(prospects)} employee(s):")
     print()
     for i, p in enumerate(prospects, 1):
-        name = _clean(p.get("full_name")) or f"Employee {i}"
+        name  = _clean(p.get("full_name")) or f"Employee {i}"
         title = _clean(p.get("job_title"))
         label = f"{name}  —  {title}" if title != "—" else name
         print(f"  {i:>3}.  {label}")
@@ -419,32 +471,27 @@ def prompt_select_employees(prospects: list) -> list:
             if valid and out:
                 return out
         except ValueError:
-            print("  Please enter numbers separated by commas, or 'all'.")
+            print("  Enter numbers separated by commas, or 'all'.")
 
 
 def display_contacts(selected: list, contacts: list) -> None:
-    """Print email + phone for selected employees."""
-    # Build contact lookup by prospect_id
     by_id = {c["prospect_id"]: c for c in contacts if c.get("prospect_id")}
-
     print()
     print("=" * 62)
     print("  Contact Details")
     print("=" * 62)
     for p in selected:
-        name = _clean(p.get("full_name")) or "Unknown"
+        name  = _clean(p.get("full_name")) or "Unknown"
         title = _clean(p.get("job_title"))
-        pid = p.get("prospect_id", "")
-        c = by_id.get(pid, {})
-        email = c.get("email", "—") if c else "—"
-        phone = c.get("phone", "—") if c else "—"
+        pid   = p.get("prospect_id", "")
+        c     = by_id.get(pid, {})
         print()
         heading = f"  {name}"
         if title != "—":
             heading += f"  ({title})"
         print(heading)
-        print(f"    Email  :  {email}")
-        print(f"    Mobile :  {phone}")
+        print(f"    Email  :  {c.get('email', '—') if c else '—'}")
+        print(f"    Mobile :  {c.get('phone', '—') if c else '—'}")
     print()
 
 
@@ -453,20 +500,12 @@ def display_contacts(selected: list, contacts: list) -> None:
 # ---------------------------------------------------------------------------
 
 def main():
-    # Initialise clients
     try:
         mcp = MCPClient()
+        ai  = _make_anthropic_client()
     except RuntimeError as exc:
         print(f"\nSetup error: {exc}\n")
         sys.exit(1)
-
-    token_file = os.environ.get("CLAUDE_SESSION_INGRESS_TOKEN_FILE", "")
-    api_key = None
-    if token_file and os.path.exists(token_file):
-        with open(token_file) as f:
-            api_key = f.read().strip()
-    base_url = os.environ.get("ANTHROPIC_BASE_URL", "https://api.anthropic.com")
-    ai = anthropic.Anthropic(api_key=api_key, base_url=base_url)
 
     # ── Step 1: Coordinates ──────────────────────────────────────────────────
     lat, lng = prompt_coords()
@@ -502,7 +541,7 @@ def main():
 
     # ── Step 4: Enrich business info ─────────────────────────────────────────
     print("  Fetching website and LinkedIn details…")
-    biz_info = step_enrich_business(mcp, session_id, biz_table)
+    biz_info   = step_enrich_business(mcp, session_id, biz_table)
     display_business(biz_info)
     session_id = biz_info.get("session_id", session_id)
 
@@ -512,7 +551,7 @@ def main():
         session_id, prospects_table, prospects = step_fetch_prospects(
             mcp, session_id, business_id
         )
-    except (RuntimeError, Exception) as exc:
+    except Exception as exc:
         print(f"\n  Could not fetch employees: {exc}")
         sys.exit(1)
 
