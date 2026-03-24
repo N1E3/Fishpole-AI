@@ -1,0 +1,879 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>FishPole — Location Agent</title>
+
+  <!-- Leaflet map -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+  <!-- Inter font -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+
+  <style>
+    /* ── Reset & base ─────────────────────────────────────────────────── */
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    :root {
+      --bg:        #0A192F;
+      --surface:   #112240;
+      --surface2:  #1a2e4a;
+      --teal:      #00BFA6;
+      --teal-dim:  #008C7E;
+      --text:      #CCD6F6;
+      --text-dim:  #8892B0;
+      --border:    #233554;
+      --error:     #FF6B6B;
+      --radius:    10px;
+      --transition: 0.2s ease;
+    }
+
+    html, body {
+      height: 100%;
+      font-family: 'Inter', system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 15px;
+      line-height: 1.6;
+    }
+
+    /* ── Layout ───────────────────────────────────────────────────────── */
+    header {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      padding: 16px 28px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface);
+    }
+    header img { height: 38px; border-radius: 6px; }
+    header h1  { font-size: 1.15rem; font-weight: 600; letter-spacing: .3px; }
+    header span { font-size: .8rem; color: var(--teal); font-weight: 500;
+                  border: 1px solid var(--teal); padding: 2px 8px; border-radius: 20px; }
+
+    main {
+      max-width: 820px;
+      margin: 36px auto;
+      padding: 0 20px 80px;
+    }
+
+    /* ── Step indicator ──────────────────────────────────────────────── */
+    .steps {
+      display: flex;
+      align-items: center;
+      gap: 0;
+      margin-bottom: 32px;
+    }
+    .step-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex: 1;
+      font-size: .78rem;
+      color: var(--text-dim);
+      font-weight: 500;
+    }
+    .step-item:last-child { flex: 0; }
+    .step-circle {
+      width: 28px; height: 28px;
+      border-radius: 50%;
+      border: 2px solid var(--border);
+      display: flex; align-items: center; justify-content: center;
+      font-size: .75rem; font-weight: 700;
+      transition: var(--transition);
+      flex-shrink: 0;
+    }
+    .step-line {
+      flex: 1; height: 2px; background: var(--border);
+      margin: 0 6px;
+      transition: background var(--transition);
+    }
+    .step-item.active   .step-circle { border-color: var(--teal); color: var(--teal); }
+    .step-item.active              { color: var(--text); }
+    .step-item.done     .step-circle { background: var(--teal); border-color: var(--teal); color: #fff; }
+    .step-item.done                { color: var(--text-dim); }
+    .step-line.done                { background: var(--teal); }
+
+    /* ── Cards ───────────────────────────────────────────────────────── */
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 28px;
+      margin-bottom: 20px;
+      animation: fadeIn .25s ease;
+    }
+    @keyframes fadeIn { from { opacity:0; transform:translateY(8px); } to { opacity:1; transform:none; } }
+
+    .card-title {
+      font-size: 1rem;
+      font-weight: 600;
+      margin-bottom: 20px;
+      color: var(--teal);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .card-title .num {
+      width: 22px; height: 22px;
+      background: var(--teal);
+      color: #fff;
+      border-radius: 50%;
+      font-size: .72rem;
+      display: flex; align-items: center; justify-content: center;
+      font-weight: 700;
+    }
+
+    /* ── Map ─────────────────────────────────────────────────────────── */
+    #map {
+      height: 340px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      margin-bottom: 18px;
+      z-index: 0;
+    }
+    .leaflet-container { background: #0d1f36; }
+
+    /* ── Inputs / controls ───────────────────────────────────────────── */
+    .input-row {
+      display: flex;
+      gap: 10px;
+      align-items: flex-end;
+      flex-wrap: wrap;
+    }
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      flex: 1;
+      min-width: 120px;
+    }
+    .field label {
+      font-size: .75rem;
+      color: var(--text-dim);
+      font-weight: 500;
+      text-transform: uppercase;
+      letter-spacing: .5px;
+    }
+    input[type="text"], input[type="number"] {
+      background: var(--surface2);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 9px 13px;
+      color: var(--text);
+      font-size: .9rem;
+      font-family: inherit;
+      outline: none;
+      transition: border-color var(--transition);
+      width: 100%;
+    }
+    input[type="text"]:focus, input[type="number"]:focus {
+      border-color: var(--teal);
+    }
+
+    /* ── Buttons ─────────────────────────────────────────────────────── */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 10px 22px;
+      border-radius: 7px;
+      font-family: inherit;
+      font-size: .88rem;
+      font-weight: 600;
+      cursor: pointer;
+      border: none;
+      transition: background var(--transition), opacity var(--transition);
+      white-space: nowrap;
+    }
+    .btn-primary   { background: var(--teal); color: #fff; }
+    .btn-primary:hover  { background: var(--teal-dim); }
+    .btn-outline   { background: transparent; color: var(--teal); border: 1px solid var(--teal); }
+    .btn-outline:hover  { background: rgba(0,191,166,.1); }
+    .btn-ghost     { background: transparent; color: var(--text-dim); border: 1px solid var(--border); }
+    .btn-ghost:hover    { color: var(--text); border-color: var(--text-dim); }
+    .btn:disabled  { opacity: .45; cursor: not-allowed; }
+
+    /* ── Business info panel ─────────────────────────────────────────── */
+    .biz-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .biz-field { display: flex; flex-direction: column; gap: 3px; }
+    .biz-field .lbl { font-size: .72rem; color: var(--text-dim); text-transform: uppercase; letter-spacing: .5px; }
+    .biz-field .val { font-size: .9rem; color: var(--text); word-break: break-all; }
+    .biz-field .val a { color: var(--teal); text-decoration: none; }
+    .biz-field .val a:hover { text-decoration: underline; }
+
+    /* ── Employee list ───────────────────────────────────────────────── */
+    .prospect-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 360px;
+      overflow-y: auto;
+      margin-bottom: 18px;
+      padding-right: 4px;
+    }
+    .prospect-list::-webkit-scrollbar { width: 5px; }
+    .prospect-list::-webkit-scrollbar-track { background: transparent; }
+    .prospect-list::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
+
+    .prospect-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 14px;
+      background: var(--surface2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      cursor: pointer;
+      transition: border-color var(--transition), background var(--transition);
+      user-select: none;
+    }
+    .prospect-row:hover        { border-color: var(--teal); }
+    .prospect-row.selected     { border-color: var(--teal); background: rgba(0,191,166,.07); }
+    .prospect-row input[type="checkbox"] { display: none; }
+    .check-box {
+      width: 18px; height: 18px;
+      border: 2px solid var(--border);
+      border-radius: 4px;
+      flex-shrink: 0;
+      transition: var(--transition);
+      display: flex; align-items: center; justify-content: center;
+    }
+    .prospect-row.selected .check-box {
+      background: var(--teal); border-color: var(--teal);
+    }
+    .check-box::after {
+      content: '';
+      display: none;
+      width: 5px; height: 9px;
+      border: 2px solid #fff;
+      border-top: none; border-left: none;
+      transform: rotate(45deg) translate(-1px, -1px);
+    }
+    .prospect-row.selected .check-box::after { display: block; }
+    .prospect-info { flex: 1; }
+    .prospect-name { font-size: .9rem; font-weight: 500; }
+    .prospect-title { font-size: .78rem; color: var(--text-dim); }
+
+    .select-actions {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .select-actions button {
+      background: none;
+      border: none;
+      color: var(--teal);
+      font-size: .78rem;
+      cursor: pointer;
+      padding: 0;
+      font-family: inherit;
+      font-weight: 500;
+    }
+    .select-actions button:hover { text-decoration: underline; }
+    .select-actions .sep { color: var(--border); }
+
+    /* ── Contact results table ───────────────────────────────────────── */
+    .contact-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: .875rem;
+    }
+    .contact-table th {
+      text-align: left;
+      padding: 8px 12px;
+      font-size: .72rem;
+      text-transform: uppercase;
+      letter-spacing: .5px;
+      color: var(--text-dim);
+      border-bottom: 1px solid var(--border);
+      font-weight: 600;
+    }
+    .contact-table td {
+      padding: 11px 12px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+    .contact-table tr:last-child td { border-bottom: none; }
+    .contact-table tr:hover td { background: rgba(255,255,255,.02); }
+    .na { color: var(--text-dim); font-style: italic; }
+    .copy-btn {
+      background: none;
+      border: none;
+      cursor: pointer;
+      color: var(--text-dim);
+      padding: 2px 5px;
+      border-radius: 4px;
+      font-size: .78rem;
+      transition: color var(--transition);
+    }
+    .copy-btn:hover { color: var(--teal); }
+
+    /* ── CSV export ──────────────────────────────────────────────────── */
+    .export-row {
+      display: flex;
+      justify-content: flex-end;
+      margin-top: 14px;
+    }
+
+    /* ── Loading spinner ─────────────────────────────────────────────── */
+    .spinner {
+      width: 18px; height: 18px;
+      border: 2px solid rgba(255,255,255,.25);
+      border-top-color: #fff;
+      border-radius: 50%;
+      animation: spin .65s linear infinite;
+      display: inline-block;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    /* ── Error / info banners ────────────────────────────────────────── */
+    .banner {
+      padding: 12px 16px;
+      border-radius: 8px;
+      font-size: .875rem;
+      margin-bottom: 16px;
+    }
+    .banner-error { background: rgba(255,107,107,.1); border: 1px solid rgba(255,107,107,.4); color: var(--error); }
+    .banner-info  { background: rgba(0,191,166,.07); border: 1px solid rgba(0,191,166,.3); color: var(--teal); }
+
+    /* ── Utility ─────────────────────────────────────────────────────── */
+    .hidden    { display: none !important; }
+    .mt8       { margin-top: 8px; }
+    .mt16      { margin-top: 16px; }
+    .row       { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .hint      { font-size: .78rem; color: var(--text-dim); margin-bottom: 12px; }
+  </style>
+</head>
+
+<body>
+
+<header>
+  <img src="/logo.png" alt="FishPole">
+  <h1>FishPole</h1>
+  <span>Location Agent</span>
+</header>
+
+<main>
+
+  <!-- Step indicator -->
+  <div class="steps" id="stepIndicator">
+    <div class="step-item active" id="si1"><div class="step-circle">1</div><span>Locate</span></div>
+    <div class="step-line" id="sl1"></div>
+    <div class="step-item" id="si2"><div class="step-circle">2</div><span>Business</span></div>
+    <div class="step-line" id="sl2"></div>
+    <div class="step-item" id="si3"><div class="step-circle">3</div><span>Employees</span></div>
+    <div class="step-line" id="sl3"></div>
+    <div class="step-item" id="si4"><div class="step-circle">4</div><span>Contacts</span></div>
+  </div>
+
+  <!-- ── Step 1: Coordinate input ──────────────────────────────────── -->
+  <div class="card" id="step1Card">
+    <div class="card-title"><span class="num">1</span> Drop a pin or enter coordinates</div>
+    <p class="hint">Click anywhere on the map to set a location, or type the coordinates below.</p>
+
+    <div id="map"></div>
+
+    <div class="input-row">
+      <div class="field">
+        <label>Latitude</label>
+        <input type="number" id="latInput" placeholder="e.g. 37.7749" step="any">
+      </div>
+      <div class="field">
+        <label>Longitude</label>
+        <input type="number" id="lngInput" placeholder="e.g. -122.4194" step="any">
+      </div>
+      <button class="btn btn-primary" id="identifyBtn">
+        <span>Identify Business</span>
+      </button>
+    </div>
+
+    <div id="step1Error" class="banner banner-error hidden mt8"></div>
+  </div>
+
+  <!-- ── Step 2: Confirm business ──────────────────────────────────── -->
+  <div class="card hidden" id="step2Card">
+    <div class="card-title"><span class="num">2</span> Confirm the business</div>
+
+    <div id="step2Banner" class="banner banner-info hidden"></div>
+
+    <div class="input-row mt8">
+      <div class="field">
+        <label>Business Name</label>
+        <input type="text" id="bizName" placeholder="Company name">
+      </div>
+      <div class="field">
+        <label>Domain (optional)</label>
+        <input type="text" id="bizDomain" placeholder="example.com">
+      </div>
+    </div>
+
+    <div class="row mt16">
+      <button class="btn btn-primary" id="matchBtn">
+        <span>Search Explorium</span>
+      </button>
+      <button class="btn btn-ghost" id="backToStep1">← Back</button>
+    </div>
+    <div id="step2Error" class="banner banner-error hidden mt8"></div>
+  </div>
+
+  <!-- ── Step 3: Business info + employee selection ─────────────────── -->
+  <div class="card hidden" id="step3Card">
+    <div class="card-title"><span class="num">3</span> Select employees to contact</div>
+
+    <div class="biz-grid" id="bizGrid"></div>
+    <hr style="border-color:var(--border); margin-bottom:18px;">
+
+    <div class="select-actions">
+      <button onclick="selectAll()">Select all</button>
+      <span class="sep">|</span>
+      <button onclick="selectNone()">None</button>
+    </div>
+
+    <div class="prospect-list" id="prospectList">
+      <div class="hint">Loading employees…</div>
+    </div>
+
+    <div class="row mt16">
+      <button class="btn btn-primary" id="getContactsBtn" disabled>
+        <span>Get Contact Details</span>
+      </button>
+      <button class="btn btn-ghost" id="backToStep2">← Back</button>
+    </div>
+    <div id="step3Error" class="banner banner-error hidden mt8"></div>
+  </div>
+
+  <!-- ── Step 4: Contact results ───────────────────────────────────── -->
+  <div class="card hidden" id="step4Card">
+    <div class="card-title"><span class="num">4</span> Contact details</div>
+
+    <div id="contactResults"></div>
+
+    <div class="export-row">
+      <button class="btn btn-outline" onclick="exportCsv()">↓ Export CSV</button>
+    </div>
+
+    <div class="row mt16">
+      <button class="btn btn-ghost" onclick="reset()">↺ Start over</button>
+      <button class="btn btn-ghost" id="backToStep3">← Back to employees</button>
+    </div>
+  </div>
+
+</main>
+
+<!-- Leaflet JS -->
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+<script>
+// ── State ────────────────────────────────────────────────────────────────
+let state = {
+  lat: null, lng: null,
+  bizName: '', bizDomain: '',
+  businessId: '', sessionId: '', bizTable: '', prospectsTable: '',
+  bizInfo: {},
+  prospects: [],
+  selected: new Set(),
+  contacts: [],
+};
+
+// ── Map setup ────────────────────────────────────────────────────────────
+const map = L.map('map', { zoomControl: true }).setView([37.7749, -122.4194], 12);
+
+L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+  attribution: '© OpenStreetMap, © CARTO',
+  subdomains: 'abcd',
+  maxZoom: 19,
+}).addTo(map);
+
+const pinIcon = L.divIcon({
+  html: `<svg width="28" height="40" viewBox="0 0 28 40" fill="none" xmlns="http://www.w3.org/2000/svg">
+    <path d="M14 0C6.27 0 0 6.27 0 14c0 9.93 14 26 14 26S28 23.93 28 14C28 6.27 21.73 0 14 0z" fill="#00BFA6"/>
+    <circle cx="14" cy="14" r="6" fill="#fff"/>
+  </svg>`,
+  iconSize: [28, 40],
+  iconAnchor: [14, 40],
+  className: '',
+});
+
+let marker = null;
+
+function setPin(lat, lng) {
+  state.lat = lat;
+  state.lng = lng;
+  document.getElementById('latInput').value = lat.toFixed(6);
+  document.getElementById('lngInput').value = lng.toFixed(6);
+  if (marker) marker.setLatLng([lat, lng]);
+  else marker = L.marker([lat, lng], { icon: pinIcon }).addTo(map);
+}
+
+map.on('click', e => setPin(e.latlng.lat, e.latlng.lng));
+
+// Manual input → update map
+['latInput','lngInput'].forEach(id => {
+  document.getElementById(id).addEventListener('change', () => {
+    const la = parseFloat(document.getElementById('latInput').value);
+    const lo = parseFloat(document.getElementById('lngInput').value);
+    if (!isNaN(la) && !isNaN(lo)) {
+      setPin(la, lo);
+      map.flyTo([la, lo], 15, { duration: 0.8 });
+    }
+  });
+});
+
+// ── Step management ───────────────────────────────────────────────────────
+function goStep(n) {
+  [1,2,3,4].forEach(i => {
+    const card = document.getElementById(`step${i}Card`);
+    card.classList.toggle('hidden', i > n);
+    // scroll into view for newly shown
+    if (i === n) setTimeout(() => card.scrollIntoView({ behavior: 'smooth', block: 'start' }), 50);
+  });
+  // Update step indicator
+  [1,2,3,4].forEach(i => {
+    const si = document.getElementById(`si${i}`);
+    si.classList.remove('active','done');
+    if (i < n)  si.classList.add('done');
+    if (i === n) si.classList.add('active');
+    if (i < 4) {
+      const sl = document.getElementById(`sl${i}`);
+      sl.classList.toggle('done', i < n);
+    }
+  });
+}
+
+// ── Utility ───────────────────────────────────────────────────────────────
+function setLoading(btnId, loading, label) {
+  const btn = document.getElementById(btnId);
+  if (!btn) return;
+  btn.disabled = loading;
+  btn.innerHTML = loading
+    ? `<span class="spinner"></span><span>Loading…</span>`
+    : `<span>${label}</span>`;
+}
+
+function showError(elemId, msg) {
+  const el = document.getElementById(elemId);
+  el.textContent = msg;
+  el.classList.remove('hidden');
+}
+function hideError(elemId) {
+  document.getElementById(elemId).classList.add('hidden');
+}
+
+async function apiFetch(path, body) {
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function clean(v) {
+  if (!v || v === 'None' || v === 'null' || v === 'N/A' || v === '-') return null;
+  return String(v).trim() || null;
+}
+
+// ── Step 1: Identify ─────────────────────────────────────────────────────
+document.getElementById('identifyBtn').addEventListener('click', async () => {
+  hideError('step1Error');
+  const la = parseFloat(document.getElementById('latInput').value);
+  const lo = parseFloat(document.getElementById('lngInput').value);
+  if (isNaN(la) || isNaN(lo)) {
+    showError('step1Error', 'Please click the map or enter valid coordinates first.');
+    return;
+  }
+  setPin(la, lo);
+  setLoading('identifyBtn', true, 'Identify Business');
+
+  try {
+    const data = await apiFetch('/api/geocode', { lat: la, lng: lo });
+    state.bizName   = data.name   || '';
+    state.bizDomain = data.domain || '';
+    document.getElementById('bizName').value   = state.bizName;
+    document.getElementById('bizDomain').value = state.bizDomain;
+
+    const banner = document.getElementById('step2Banner');
+    if (state.bizName) {
+      banner.textContent = `Identified: ${state.bizName}${state.bizDomain ? ' (' + state.bizDomain + ')' : ''}`;
+      banner.classList.remove('hidden');
+    } else {
+      banner.classList.add('hidden');
+    }
+    goStep(2);
+  } catch (e) {
+    showError('step1Error', e.message);
+  } finally {
+    setLoading('identifyBtn', false, 'Identify Business');
+  }
+});
+
+// ── Step 2: Match business ────────────────────────────────────────────────
+document.getElementById('matchBtn').addEventListener('click', async () => {
+  hideError('step2Error');
+  const name   = document.getElementById('bizName').value.trim();
+  const domain = document.getElementById('bizDomain').value.trim();
+  if (!name && !domain) {
+    showError('step2Error', 'Please enter at least a business name or domain.');
+    return;
+  }
+  setLoading('matchBtn', true, 'Search Explorium');
+
+  try {
+    const data = await apiFetch('/api/match', {
+      name, domain, lat: state.lat, lng: state.lng
+    });
+    state.businessId = data.business_id || '';
+    state.sessionId  = data.session_id  || '';
+    state.bizTable   = data.biz_table   || '';
+    state.bizInfo    = data;
+
+    renderBizInfo(data);
+    goStep(3);
+    loadProspects();
+  } catch (e) {
+    showError('step2Error', e.message);
+  } finally {
+    setLoading('matchBtn', false, 'Search Explorium');
+  }
+});
+
+document.getElementById('backToStep1').addEventListener('click', () => goStep(1));
+document.getElementById('backToStep2').addEventListener('click', () => goStep(2));
+document.getElementById('backToStep3').addEventListener('click', () => goStep(3));
+
+// ── Business info render ──────────────────────────────────────────────────
+function renderBizInfo(info) {
+  const grid = document.getElementById('bizGrid');
+  const fields = [
+    { lbl: 'Company',  val: clean(info.name) },
+    { lbl: 'Website',  val: clean(info.website), link: true },
+    { lbl: 'LinkedIn', val: clean(info.linkedin), link: true },
+    { lbl: 'Industry', val: clean(info.industry) },
+    { lbl: 'Size',     val: clean(info.size) ? clean(info.size) + ' employees' : null },
+    { lbl: 'Location', val: [clean(info.city), clean(info.country)].filter(Boolean).join(', ') || null },
+  ];
+  grid.innerHTML = fields.map(f => `
+    <div class="biz-field">
+      <span class="lbl">${f.lbl}</span>
+      <span class="val">${
+        f.val
+          ? (f.link
+              ? `<a href="${f.val.startsWith('http') ? f.val : 'https://'+f.val}" target="_blank" rel="noopener">${f.val}</a>`
+              : f.val)
+          : '<span class="na">—</span>'
+      }</span>
+    </div>
+  `).join('');
+}
+
+// ── Step 3: Prospects ─────────────────────────────────────────────────────
+async function loadProspects() {
+  const list = document.getElementById('prospectList');
+  list.innerHTML = '<div class="hint"><span class="spinner"></span> Fetching employee list…</div>';
+  document.getElementById('getContactsBtn').disabled = true;
+  hideError('step3Error');
+  state.selected.clear();
+
+  try {
+    const data = await apiFetch('/api/prospects', {
+      business_id: state.businessId,
+      session_id:  state.sessionId,
+    });
+    state.prospects      = data.prospects || [];
+    state.prospectsTable = data.prospects_table || '';
+    if (data.session_id) state.sessionId = data.session_id;
+
+    if (!state.prospects.length) {
+      list.innerHTML = '<div class="hint">No employee records found for this business.</div>';
+      return;
+    }
+    renderProspects();
+  } catch (e) {
+    list.innerHTML = '';
+    showError('step3Error', e.message);
+  }
+}
+
+function renderProspects() {
+  const list = document.getElementById('prospectList');
+  list.innerHTML = state.prospects.map((p, i) => {
+    const name  = clean(p.full_name)  || `Employee ${i+1}`;
+    const title = clean(p.job_title);
+    return `
+      <div class="prospect-row" data-idx="${i}" onclick="toggleSelect(${i})">
+        <div class="check-box"></div>
+        <div class="prospect-info">
+          <div class="prospect-name">${esc(name)}</div>
+          ${title ? `<div class="prospect-title">${esc(title)}</div>` : ''}
+        </div>
+      </div>`;
+  }).join('');
+  updateGetBtn();
+}
+
+function toggleSelect(i) {
+  if (state.selected.has(i)) state.selected.delete(i);
+  else state.selected.add(i);
+  const row = document.querySelector(`.prospect-row[data-idx="${i}"]`);
+  if (row) row.classList.toggle('selected', state.selected.has(i));
+  updateGetBtn();
+}
+
+function selectAll() {
+  state.prospects.forEach((_, i) => state.selected.add(i));
+  document.querySelectorAll('.prospect-row').forEach(r => r.classList.add('selected'));
+  updateGetBtn();
+}
+function selectNone() {
+  state.selected.clear();
+  document.querySelectorAll('.prospect-row').forEach(r => r.classList.remove('selected'));
+  updateGetBtn();
+}
+
+function updateGetBtn() {
+  const btn = document.getElementById('getContactsBtn');
+  const n = state.selected.size;
+  btn.disabled = n === 0;
+  btn.innerHTML = n
+    ? `<span>Get Contacts for ${n} employee${n>1?'s':''}</span>`
+    : `<span>Get Contact Details</span>`;
+}
+
+// ── Step 4: Contacts ──────────────────────────────────────────────────────
+document.getElementById('getContactsBtn').addEventListener('click', async () => {
+  hideError('step3Error');
+  const selected = [...state.selected].map(i => state.prospects[i]);
+  const ids = selected.map(p => p.prospect_id).filter(Boolean);
+
+  setLoading('getContactsBtn', true, 'Get Contact Details');
+
+  try {
+    const body = ids.length
+      ? { prospect_ids: ids }
+      : { session_id: state.sessionId, prospects_table: state.prospectsTable };
+
+    const contacts = await apiFetch('/api/contacts', body);
+    state.contacts = contacts;
+    renderContacts(selected, contacts);
+    goStep(4);
+  } catch (e) {
+    showError('step3Error', e.message);
+  } finally {
+    setLoading('getContactsBtn', false, 'Get Contact Details');
+    updateGetBtn();
+  }
+});
+
+function renderContacts(selected, contacts) {
+  const byId = {};
+  contacts.forEach(c => { if (c.prospect_id) byId[c.prospect_id] = c; });
+
+  const rows = selected.map(p => {
+    const c = byId[p.prospect_id] || {};
+    const email = clean(c.email);
+    const phone = clean(c.phone);
+    return { ...p, email, phone };
+  });
+
+  document.getElementById('contactResults').innerHTML = `
+    <table class="contact-table">
+      <thead>
+        <tr>
+          <th>Name</th><th>Title</th><th>Email</th><th>Mobile</th>
+        </tr>
+      </thead>
+      <tbody>
+        ${rows.map(r => `
+          <tr>
+            <td>${esc(clean(r.full_name) || '—')}</td>
+            <td class="${clean(r.job_title)?'':'na'}">${esc(clean(r.job_title) || '—')}</td>
+            <td>${email_cell(r.email)}</td>
+            <td>${phone_cell(r.phone)}</td>
+          </tr>
+        `).join('')}
+      </tbody>
+    </table>`;
+}
+
+function email_cell(v) {
+  if (!v) return '<span class="na">—</span>';
+  return `<a href="mailto:${esc(v)}" style="color:var(--teal)">${esc(v)}</a>
+          <button class="copy-btn" onclick="copy('${esc(v)}',this)" title="Copy">⎘</button>`;
+}
+function phone_cell(v) {
+  if (!v) return '<span class="na">—</span>';
+  return `${esc(v)} <button class="copy-btn" onclick="copy('${esc(v)}',this)" title="Copy">⎘</button>`;
+}
+function copy(text, btn) {
+  navigator.clipboard.writeText(text).then(() => {
+    const orig = btn.textContent;
+    btn.textContent = '✓';
+    setTimeout(() => btn.textContent = orig, 1400);
+  });
+}
+
+// ── Export CSV ────────────────────────────────────────────────────────────
+function exportCsv() {
+  const selected = [...state.selected].map(i => state.prospects[i]);
+  const byId = {};
+  state.contacts.forEach(c => { if (c.prospect_id) byId[c.prospect_id] = c; });
+
+  const rows = [['Name','Title','Email','Mobile']];
+  selected.forEach(p => {
+    const c = byId[p.prospect_id] || {};
+    rows.push([
+      clean(p.full_name)  || '',
+      clean(p.job_title)  || '',
+      clean(c.email)      || '',
+      clean(c.phone)      || '',
+    ]);
+  });
+
+  const csv = rows.map(r => r.map(v => `"${String(v).replace(/"/g,'""')}"`).join(',')).join('\n');
+  const blob = new Blob([csv], { type: 'text/csv' });
+  const url  = URL.createObjectURL(blob);
+  const a    = document.createElement('a');
+  a.href     = url;
+  a.download = `fishpole-contacts-${Date.now()}.csv`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+// ── Reset ─────────────────────────────────────────────────────────────────
+function reset() {
+  state = {
+    lat: null, lng: null,
+    bizName: '', bizDomain: '',
+    businessId: '', sessionId: '', bizTable: '', prospectsTable: '',
+    bizInfo: {}, prospects: [], selected: new Set(), contacts: [],
+  };
+  if (marker) { map.removeLayer(marker); marker = null; }
+  document.getElementById('latInput').value  = '';
+  document.getElementById('lngInput').value  = '';
+  document.getElementById('bizName').value   = '';
+  document.getElementById('bizDomain').value = '';
+  goStep(1);
+  map.setView([37.7749, -122.4194], 12);
+}
+
+// ── Escape HTML ───────────────────────────────────────────────────────────
+function esc(s) {
+  return String(s ?? '')
+    .replace(/&/g,'&amp;')
+    .replace(/</g,'&lt;')
+    .replace(/>/g,'&gt;')
+    .replace(/"/g,'&quot;');
+}
+</script>
+
+</body>
+</html>
